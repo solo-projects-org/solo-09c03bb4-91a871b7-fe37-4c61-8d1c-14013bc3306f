@@ -1,0 +1,17 @@
+# 运行数据与缓存
+/data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+/tmp/
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store

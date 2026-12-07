@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>铝板质检 · 厚度预警参数遴选</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark">铝</span>
+        <div>
+          <h1>铝板厚度预警参数遴选</h1>
+          <p>已复核试轧记录 · 逐段标注 · 整数 k / h 搜索 · 班组报告下载</p>
+        </div>
+      </div>
+      <div class="dataset-switch">
+        <label for="datasetSelect">当前试轧档案</label>
+        <select id="datasetSelect" aria-label="选择试轧档案"></select>
+        <button id="sampleBtn" class="btn ghost" type="button">载入样例试跑</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 全局提示 -->
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+    <!-- ① 上传 -->
+    <section class="card" id="uploadCard">
+      <div class="card-head">
+        <span class="step-no">1</span>
+        <div>
+          <h2>上传试轧记录 CSV</h2>
+          <p>CSV 须包含三列：<code>换辊段号</code>、<code>测次号</code>、<code>厚度偏差</code>（偏厚为正，单位 μm）。兼容带 BOM 的 UTF-8 与 GB18030 编码，表头支持常见别名。</p>
+        </div>
+      </div>
+      <div class="upload-row">
+        <input type="file" id="csvFile" accept=".csv,text/csv" class="file-input">
+        <button id="uploadBtn" class="btn primary" type="button">上传并解析</button>
+        <a class="btn link" href="/api/sample.csv">下载样例 CSV</a>
+      </div>
+      <div id="uploadMsg" class="msg" hidden></div>
+      <div id="datasetSummary" class="summary-strip" hidden></div>
+    </section>
+
+    <!-- ② 标注 -->
+    <section class="card workflow-card" id="labelCard" hidden>
+      <div class="card-head">
+        <span class="step-no">2</span>
+        <div>
+          <h2>逐段标注 <span id="labelProgress" class="badge badge-info"></span></h2>
+          <p>每段二选一：标为<strong>稳定</strong>（该参数下全程不报警），或填写<strong>应首次报警的测次区间</strong>（含首尾，端点须为本段存在的测次号）。标注可随时更正，更正后已选参数会重新校验。</p>
+        </div>
+      </div>
+      <div id="segmentList" class="segment-list"></div>
+    </section>
+
+    <!-- ③ 搜索 -->
+    <section class="card workflow-card" id="searchCard" hidden>
+      <div class="card-head">
+        <span class="step-no">3</span>
+        <div>
+          <h2>搜索整数预警参数</h2>
+          <p>每段从零累计：<code>累计 = max(0, 上轮累计 + 厚度偏差 − k)</code>，累计首次 ≥ <code>h</code> 即报警。枚举所有非负 k（上限 ≤ 200），给出同时满足全部标注的正整数 h 范围。</p>
+        </div>
+      </div>
+      <div class="search-row">
+        <div class="field">
+          <label for="kMax">k 搜索上限</label>
+          <input id="kMax" type="number" min="0" max="200" step="1" value="20">
+          <span class="hint">非负整数，最大 200</span>
+        </div>
+        <div class="field">
+          <label for="hMax">h 搜索上限</label>
+          <input id="hMax" type="number" min="1" step="1" value="200">
+          <span class="hint">正整数（μm）</span>
+        </div>
+        <button id="searchBtn" class="btn primary" type="button">开始搜索</button>
+      </div>
+      <div id="searchMsg" class="msg" hidden></div>
+      <div id="searchResult" hidden>
+        <p id="searchSummary" class="search-summary"></p>
+        <div class="table-wrap">
+          <table class="grid">
+            <thead>
+              <tr>
+                <th scope="col">可行 k</th>
+                <th scope="col">对应正整数 h 范围</th>
+                <th scope="col">选定 h</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody id="kRows"></tbody>
+          </table>
+        </div>
+        <details class="formula-help">
+          <summary>为什么每个 k 对应一个连续的 h 范围？</summary>
+          <p>对固定 k，记第 j 个测次后的归零累计为 A<sub>j</sub>。区间标注 [a,b] 要求首次报警落在其中，等价于
+          <code>h &gt; max(测次号&lt;a 的 A)</code> 且 <code>h ≤ max(测次号≤b 的 A)</code>；
+          稳定标注等价于 <code>h &gt; max(全段 A)</code>。所有段的下界取最大、上界取最小，故合并后仍是一个整数闭区间。</p>
+        </details>
+      </div>
+    </section>
+
+    <!-- ④ 下载 -->
+    <section class="card workflow-card" id="downloadCard" hidden>
+      <div class="card-head">
+        <span class="step-no">4</span>
+        <div>
+          <h2>选择参数并下载班组报告</h2>
+          <p>选择会保存在服务器上，与当前档案绑定。每次下载都<strong>依据数据库中同一份已保存标注</strong>重新计算；若更正使所选参数失效，将拒绝下载并列出不符的段。</p>
+        </div>
+      </div>
+
+      <div id="selectionBox"></div>
+      <div id="validationBox"></div>
+
+      <div class="download-row">
+        <button id="downloadBtn" class="btn primary big" type="button">下载参数报告 CSV</button>
+        <button id="recheckBtn" class="btn" type="button">重新校验已选参数</button>
+      </div>
+      <div id="downloadMsg" class="msg" hidden></div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container">
+      <span>铝板质检组 · 厚度预警参数遴选工具</span>
+      <span>Flask + SQLite · 数据保存在服务器 <code>data/quality.db</code></span>
+    </div>
+  </footer>
+
+  <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>

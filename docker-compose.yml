@@ -1,0 +1,19 @@
+services:
+  aluminum-quality-web:
+    build: .
+    image: aluminum-thickness-warning:1.0
+    container_name: aluminum-quality-app
+    ports:
+      - "5000:5000"
+    environment:
+      - QUALITY_DB=/app/data/quality.db
+    volumes:
+      # 试轧数据、标注与已选参数保存在宿主机 ./data，容器重建不丢
+      - ./data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5000/api/health', timeout=3).status==200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
