@@ -69,10 +69,49 @@ function trimNum(raw) {
   return String(raw);
 }
 
+function devClass(raw) {
+  const n = parseFloat(raw);
+  if (!Number.isFinite(n)) return "";
+  return n > 0 ? "d-pos" : n < 0 ? "d-neg" : "d-zero";
+}
+
+function chipsHtml(measurements) {
+  return measurements
+    .map((m) => {
+      const cls = devClass(m.deviation);
+      return `<span class="chip" title="测次 ${m.meas_no}：偏差 ${esc(m.deviation)} μm">
+        <b>#${m.meas_no}</b><span class="${cls}">${fmtDev(m.deviation)}</span></span>`;
+    })
+    .join("");
+}
+
+function runBlocksHtml(runs) {
+  return runs
+    .map((r) => {
+      const span = r.end > r.start ? `#${r.start}–#${r.end}` : `#${r.start}`;
+      return `<span class="run-block" title="连号同值区间：测次 ${r.start}–${r.end} 连续 ${r.count} 条，厚度偏差均为 ${esc(r.deviation)} μm">
+        <b>${span}</b><span class="${devClass(r.deviation)}">${fmtDev(r.deviation)}</span>
+        <em>×${r.count}</em>
+      </span>`;
+    })
+    .join("");
+}
+
 function labelText(label) {
   if (!label) return "未标注";
   if (label.kind === "stable") return "稳定";
   return `区间 [${label.start}, ${label.end}]`;
+}
+
+function minMaxMeasNo(nums) {
+  // 不用 Math.min(...nums)：长卷（数万测次）展开参数会超出引擎实参上限
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const n of nums) {
+    if (n < lo) lo = n;
+    if (n > hi) hi = n;
+  }
+  return { lo: Number.isFinite(lo) ? lo : 0, hi: Number.isFinite(hi) ? hi : 0 };
 }
 
 /* ------------------------------------------------------------- 档案列表 */
@@ -137,14 +176,19 @@ function renderSegments() {
     .map((s) => {
       const label = s.label;
       const nums = s.measurements.map((m) => m.meas_no);
-      const chips = s.measurements
-        .map((m) => {
-          const n = parseFloat(m.deviation);
-          const cls = n > 0 ? "d-pos" : n < 0 ? "d-neg" : "d-zero";
-          return `<span class="chip" title="测次 ${m.meas_no}：偏差 ${esc(m.deviation)} μm">
-            <b>#${m.meas_no}</b><span class="${cls}">${fmtDev(m.deviation)}</span></span>`;
-        })
-        .join("");
+      const { lo: minNo, hi: maxNo } = minMaxMeasNo(nums);
+      const runs = Array.isArray(s.runs) ? s.runs : [];
+      const hasRuns = runs.length > 0;
+
+      // 新档案的整数长卷：默认按连号同值区间成组展示，避免上万芯片卡死页面；
+      // 仍可展开「逐测次查看实测」查看/核对每一条原始记录。
+      const bodyHtml = hasRuns
+        ? `<div class="runs">${runBlocksHtml(runs)}</div>
+           <details class="meas-detail">
+             <summary>逐测次查看实测（${s.measurements.length} 条）</summary>
+             <div class="chips meas-chips" data-filled="0"></div>
+           </details>`
+        : `<div class="chips">${chipsHtml(s.measurements)}</div>`;
 
       const badge = label
         ? `<span class="label-badge badge ${label.kind === "stable" ? "badge-ok" : "badge-info"}">${esc(labelText(label))}${label.updated_at ? ` · ${esc(label.updated_at)}` : ""}</span>`
@@ -157,10 +201,10 @@ function renderSegments() {
       <article class="seg-card ${label ? "has-label" : "no-label"}" data-sid="${s.id}">
         <div class="seg-head">
           <h3>换辊段 ${esc(s.seg_key)}</h3>
-          <span class="seg-meta">${s.measurements.length} 个测次 · 测次号 ${Math.min(...nums)}–${Math.max(...nums)}</span>
+          <span class="seg-meta">${s.measurements.length} 个测次 · 测次号 ${minNo}–${maxNo}${hasRuns ? ` · ${runs.length} 个连号同值区间` : ""}</span>
           ${badge}
         </div>
-        <div class="chips">${chips}</div>
+        ${bodyHtml}
         <div class="label-form">
           <label class="radio"><input type="radio" name="kind-${s.id}" value="stable" ${label && label.kind === "stable" ? "checked" : ""}> 稳定（全程不报警）</label>
           <label class="radio"><input type="radio" name="kind-${s.id}" value="interval" ${label && label.kind === "interval" ? "checked" : ""}> 区间：首报测次在</label>
@@ -175,6 +219,19 @@ function renderSegments() {
       </article>`;
     })
     .join("");
+
+  // 逐测次明细在首次展开时才渲染芯片（长卷下保持首屏轻快）
+  $$(".meas-detail", list).forEach((detail) => {
+    detail.addEventListener("toggle", () => {
+      if (!detail.open) return;
+      const box = $(".meas-chips", detail);
+      if (!box || box.dataset.filled === "1") return;
+      const card = detail.closest(".seg-card");
+      const seg = state.data.segments.find((x) => x.id === Number(card.dataset.sid));
+      if (seg) box.innerHTML = chipsHtml(seg.measurements);
+      box.dataset.filled = "1";
+    });
+  });
 }
 
 async function saveLabel(card) {
@@ -233,7 +290,39 @@ function renderSearchReset() {
   state.search = null;
   $("#searchResult").hidden = true;
   $("#kRows").innerHTML = "";
+  const statsBox = $("#searchStats");
+  if (statsBox) {
+    statsBox.hidden = true;
+    statsBox.innerHTML = "";
+  }
   showMsg($("#searchMsg"), "");
+}
+
+function renderSearchStats(stats) {
+  const box = $("#searchStats");
+  if (!box) return;
+  if (!stats) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  const fmt = (n) => Number(n || 0).toLocaleString("zh-CN");
+  const items = [
+    `搜索耗时 <strong>${stats.elapsed_ms ?? "—"}</strong> ms`,
+    `读取实测记录 <strong>${fmt(stats.measurement_records_read)}</strong> 条`,
+    `读取连号同值区间 <strong>${fmt(stats.run_intervals_read)}</strong> 个`,
+    `区间闭式运算访问 <strong>${fmt(stats.run_arithmetic_visits)}</strong> 步`,
+  ];
+  if (stats.fast_segments) items.push(`<strong>${stats.fast_segments}</strong> 段走同值区间加速`);
+  if (stats.pointwise_segments) items.push(`<strong>${stats.pointwise_segments}</strong> 段逐点计算`);
+  items.push(`本次逐点累计 <strong>${fmt(stats.pointwise_accumulations)}</strong> 次`);
+  if (stats.baseline_pointwise_accumulations) {
+    items.push(`旧逐点口径约需 <strong>${fmt(stats.baseline_pointwise_accumulations)}</strong> 次累计`);
+  }
+  box.innerHTML =
+    '<span class="stats-title">加速 / 读取统计</span>' +
+    items.map((t) => `<span class="stat-chip">${t}</span>`).join("");
+  box.hidden = false;
 }
 
 async function runSearch() {
@@ -278,6 +367,7 @@ function renderSearchResult(result) {
   const box = $("#searchResult");
   box.hidden = false;
   showMsg($("#searchMsg"), "");
+  renderSearchStats(result.stats);
   const sel = state.data?.selection;
   $("#searchSummary").innerHTML =
     `在 k = 0 … ${result.k_max}（共 ${result.k_candidates} 个非负 k）、h = 1 … ${result.h_max} 范围内，` +

@@ -19,13 +19,28 @@
 
 因此对每个 k，所有标注对 h 的约束合并后仍是一个连续整数区间 [h_lo, h_hi]，
 这正是页面要列出的“对应正整数 h 范围”。
+
+加速口径（长卷同值区间）
+------------------------
+当一段内若干**测次号连号**且**偏差同为整数微米**时，把它们合并为一个
+``Run(start_no, end_no, deviation)``（连号同值区间）。区间内每个测点的净增量
+``q = deviation - k`` 为常数，递推可闭式完成，无需逐点累计：
+
+- run 前 t 个测点后的累计恒为 ``max(0, acc + t*q)``；
+- q >= 0 时区间内最大值在第 t 点（末点）；q < 0 时最大值在第 1 点。
+
+遇到测次号跳号（如 1、2 之后是 4、5）时，跳号处不产生任何累计步骤，
+切点落在缺号上时取前一实测点的累计（即扫描只覆盖真实测点，run 在缺口处断开、
+跨 run 携带累计状态）。标注端点落在某个连号同值区间内部时，按切点取该 run 的
+前缀闭式最大值，结果与逐点递推**完全一致**（小数偏差段、无区间数据的旧档案
+仍走 :func:`label_h_bounds` 的逐点原口径）。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_FLOOR
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 ZERO = Decimal(0)
 
@@ -44,11 +59,32 @@ class Measurement:
 
 
 @dataclass(frozen=True)
+class Run:
+    """连号同值区间：测次号 ``start_no..end_no`` 连续，且偏差同为 ``deviation``。
+
+    仅用于整段偏差均为整数微米的加速路径；``count`` 为区间内实测条数。
+    """
+
+    start_no: int
+    end_no: int
+    deviation: Decimal
+
+    @property
+    def count(self) -> int:
+        return self.end_no - self.start_no + 1
+
+
+@dataclass(frozen=True)
 class SegmentSeries:
-    """一个换辊段的全部测次，按测次号升序排列。"""
+    """一个换辊段的全部测次，按测次号升序排列。
+
+    ``runs`` 为新档案中随实测同时入档的连号同值区间（仅整段整数偏差段有值）；
+    为 None 时搜索按 ``measurements`` 逐点递推（旧 SQLite 档案 / 小数偏差段）。
+    """
 
     seg_key: str
     measurements: tuple[Measurement, ...] = field(default_factory=tuple)
+    runs: tuple[Run, ...] | None = None
 
     @classmethod
     def from_rows(cls, seg_key: str, rows: Sequence[tuple[int, Decimal]]) -> "SegmentSeries":
@@ -57,6 +93,10 @@ class SegmentSeries:
             for m, d in sorted(rows, key=lambda x: x[0])
         )
         return cls(seg_key=seg_key, measurements=meas)
+
+    @classmethod
+    def from_runs(cls, seg_key: str, runs: Sequence[Run]) -> "SegmentSeries":
+        return cls(seg_key=seg_key, measurements=(), runs=tuple(runs))
 
 
 @dataclass(frozen=True)
@@ -106,8 +146,39 @@ class SegmentCheck:
         return "无报警" if self.first_alarm is None else str(self.first_alarm)
 
 
+@dataclass
+class SearchStats:
+    """搜索工作量计数（用于自测与页面展示“加速没有增加读取/累计”）。
+
+    所有计数均为本次 :func:`search_parameters` 调用内的真实执行量。
+    """
+
+    k_candidates: int = 0
+    segments: int = 0
+    fast_segments: int = 0          # 走连号同值区间闭式路径的段数
+    pointwise_segments: int = 0     # 走逐点原口径的段数
+    run_intervals_total: int = 0    # 快速段包含的 Run 区间总数（与 k 无关）
+    run_visits: int = 0             # 闭式扫描中实际访问的 Run 次数（随 k 增长）
+    fast_bound_evals: int = 0       # 快速边界计算次数 = k 候选数 × 快速段数
+    pointwise_accumulations: int = 0  # 回退路径实际执行的逐点累计次数
+    baseline_accumulations: int = 0   # 若全部逐点搜索的累计次数 = k 候选数 × 实测条数
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "k_candidates": self.k_candidates,
+            "segments": self.segments,
+            "fast_segments": self.fast_segments,
+            "pointwise_segments": self.pointwise_segments,
+            "run_intervals_total": self.run_intervals_total,
+            "run_arithmetic_visits": self.run_visits,
+            "fast_bound_evals": self.fast_bound_evals,
+            "pointwise_accumulations": self.pointwise_accumulations,
+            "baseline_pointwise_accumulations": self.baseline_accumulations,
+        }
+
+
 # ---------------------------------------------------------------------------
-# 核心递推
+# 核心递推（逐点原口径，同时是快速路径的等价参照）
 # ---------------------------------------------------------------------------
 
 
@@ -158,7 +229,7 @@ def label_h_bounds(
 ) -> tuple[int, int]:
     """计算单个标注在固定 k 下对整数 h 的约束 [lo, hi]（已与全局 h 上限取 min）。
 
-    下界至少为 1（h 必须是正整数）。
+    下界至少为 1（h 必须是正整数）。这是题目原口径的逐点实现。
     """
     path = cumulative_path(series.measurements, k)
     if label.is_stable:
@@ -176,6 +247,163 @@ def label_h_bounds(
 
 
 # ---------------------------------------------------------------------------
+# 连号同值区间压缩与闭式边界（加速路径，与逐点口径严格等价）
+# ---------------------------------------------------------------------------
+
+
+def is_integer_deviation(value: Decimal) -> bool:
+    """偏差值是否为整数微米（Decimal('7.0') 也算整数）。"""
+    return value == value.to_integral_value()
+
+
+def build_runs(measurements: Sequence[Measurement]) -> tuple[Run, ...]:
+    """把按测次号升序的测点压缩为极大的连号同值区间。
+
+    仅当相邻测点测次号相差 1 且偏差值相等时才并入同一区间；
+    跳号或偏差变化都会断开。输入约定已按测次号升序（``SegmentSeries.from_rows``
+    会排序）。
+    """
+    raw_runs: list[list[Any]] = []  # [start_no, end_no, deviation]
+    for m in measurements:
+        if (
+            raw_runs
+            and m.meas_no == raw_runs[-1][1] + 1
+            and m.deviation == raw_runs[-1][2]
+        ):
+            raw_runs[-1][1] = m.meas_no  # 延长连号同值区间
+        else:
+            raw_runs.append([m.meas_no, m.meas_no, m.deviation])
+    return tuple(Run(start_no=s, end_no=e, deviation=d) for s, e, d in raw_runs)
+
+
+def runs_from_rows(rows: Sequence[tuple[int, Decimal]]) -> tuple[Run, ...] | None:
+    """从 (测次号, 偏差) 行构造连号同值区间；含小数偏差时返回 None。
+
+    供持久化层在入档前判断“整段偏差均为整数微米”。
+    """
+    ordered = sorted(rows, key=lambda x: x[0])
+    if not ordered or any(not is_integer_deviation(d) for _, d in ordered):
+        return None
+    return build_runs(
+        tuple(Measurement(meas_no=m, deviation=d) for m, d in ordered)
+    )
+
+
+def _run_prefix_max_and_end(
+    acc: Decimal, q: Decimal, t: int
+) -> tuple[Decimal, Decimal]:
+    """常量净增量 ``q = d - k`` 的 run 前 ``t`` 个测点。
+
+    返回 ``(前 t 个测点评分累计的最大值, 第 t 个测点后的累计)``。
+    递推为 ``A_j = max(0, A_{j-1} + q)``：
+    ``A_t = max(0, acc + t*q)``；q>=0 时单调不减（最大值在末点），
+    q<0 时单调不增（最大值在第 1 点）。
+    """
+    if t <= 0:
+        return ZERO, acc
+    end = acc + t * q
+    if end < ZERO:
+        end = ZERO
+    if q >= ZERO:
+        peak = end
+    else:
+        first = acc + q
+        peak = first if first >= ZERO else ZERO
+    return peak, end
+
+
+def runs_cut_max(
+    runs: Sequence[Run],
+    k: int,
+    cut: int,
+    *,
+    inclusive: bool,
+    stats: SearchStats | None = None,
+) -> Decimal:
+    """测次号 ``<= cut``（inclusive）或 ``< cut`` 的测点累计最大值。
+
+    切点落在 run 内部时只取该 run 的前缀闭式最大值；切点落在跳号缺口时，
+    前面的 run 全部计入、当前及后续 run 无合格测点，累计自然沿用前一实测值。
+    无合格测点时返回 0（与 :func:`_max_accum_at_most` 一致）。
+    """
+    acc = ZERO
+    best = ZERO
+    for run in runs:
+        q = run.deviation - k
+        if inclusive:
+            t = min(run.count, max(0, cut - run.start_no + 1))
+        else:
+            t = min(run.count, max(0, cut - run.start_no))
+        if stats is not None:
+            stats.run_visits += 1
+        if t <= 0:
+            break
+        peak, end = _run_prefix_max_and_end(acc, q, t)
+        if peak > best:
+            best = peak
+        if t < run.count:
+            # 切点位于本 run 内部：后续 run 的测次号都更大，不可能合格
+            return best
+        acc = end
+    return best
+
+
+def runs_peak(
+    runs: Sequence[Run], k: int, stats: SearchStats | None = None
+) -> Decimal:
+    """整段全部测点的累计最大值（稳定标注用）。"""
+    acc = ZERO
+    best = ZERO
+    for run in runs:
+        q = run.deviation - k
+        if stats is not None:
+            stats.run_visits += 1
+        peak, end = _run_prefix_max_and_end(acc, q, run.count)
+        if peak > best:
+            best = peak
+        acc = end
+    return best
+
+
+def runs_label_h_bounds(
+    runs: Sequence[Run],
+    label: Label,
+    k: int,
+    h_max_limit: int,
+    stats: SearchStats | None = None,
+) -> tuple[int, int]:
+    """:func:`label_h_bounds` 的连号同值区间闭式等价实现。"""
+    if label.is_stable:
+        peak = runs_peak(runs, k, stats)
+        lo = floor_int(peak) + 1
+        hi = h_max_limit
+        return max(1, lo), hi
+
+    assert label.start is not None and label.end is not None
+    before = runs_cut_max(runs, k, label.start, inclusive=False, stats=stats)
+    by_end = runs_cut_max(runs, k, label.end, inclusive=True, stats=stats)
+    lo = max(1, floor_int(before) + 1)
+    hi = min(h_max_limit, floor_int(by_end))
+    return lo, hi
+
+
+def resolve_runs(series: SegmentSeries) -> tuple[tuple[Run, ...] | None, bool]:
+    """确定一个段搜索时使用的区间数据。
+
+    返回 ``(runs, fast)``：档案已随档写入 runs 时直接使用；否则若整段偏差
+    均为整数，现场压缩一次（仅 O(n) 一次，避免每个 k 重复逐点）；
+    小数偏差段返回 ``(None, False)`` 走逐点原口径。
+    """
+    if series.runs is not None:
+        return series.runs, True
+    if series.measurements and all(
+        is_integer_deviation(m.deviation) for m in series.measurements
+    ):
+        return build_runs(series.measurements), True
+    return None, False
+
+
+# ---------------------------------------------------------------------------
 # 搜索与核验
 # ---------------------------------------------------------------------------
 
@@ -185,10 +413,15 @@ def search_parameters(
     labels: Mapping[str, Label],
     k_max: int,
     h_max: int,
+    stats: SearchStats | None = None,
 ) -> list[FeasibleK]:
     """枚举 k=0..k_max，求每个 k 下满足全部标注的 h 范围。
 
     调用方需保证每个段都有标注。返回按 k 升序的可行 k 列表。
+
+    整段整数偏差的段自动走连号同值区间闭式加速（新档案使用入档区间，
+    其余现场压缩）；小数偏差段与无区间旧档案走逐点原口径，结果不变。
+    传入 ``stats`` 可收集真实读取/累计工作量计数。
     """
     if k_max < 0 or k_max > 200:
         raise ValueError("k 搜索上限必须是 0..200 的整数")
@@ -198,12 +431,39 @@ def search_parameters(
     if missing:
         raise ValueError(f"尚有段未标注：{', '.join(missing)}")
 
+    plan: dict[str, tuple[tuple[Run, ...] | None, bool]] = {}
+    if stats is not None:
+        stats.k_candidates = k_max + 1
+        stats.segments = len(segments)
+    for seg_key, series in segments.items():
+        runs, fast = resolve_runs(series)
+        plan[seg_key] = (runs, fast)
+        if stats is not None:
+            stats.baseline_accumulations += (k_max + 1) * len(series.measurements)
+            if fast and runs is not None:
+                stats.fast_segments += 1
+                stats.run_intervals_total += len(runs)
+            else:
+                stats.pointwise_segments += 1
+
     results: list[FeasibleK] = []
     for k in range(k_max + 1):
         lo = 1
         hi = h_max
         for seg_key, series in segments.items():
-            seg_lo, seg_hi = label_h_bounds(series, labels[seg_key], k, h_max)
+            runs, fast = plan[seg_key]
+            label = labels[seg_key]
+            if fast and runs is not None:
+                seg_lo, seg_hi = runs_label_h_bounds(
+                    runs, label, k, h_max, stats=stats
+                )
+                if stats is not None:
+                    stats.fast_bound_evals += 1
+            else:
+                seg_lo, seg_hi = label_h_bounds(series, label, k, h_max)
+                if stats is not None:
+                    # label_h_bounds 内 cumulative_path 每 k 每段逐点累计一次
+                    stats.pointwise_accumulations += len(series.measurements)
             lo = max(lo, seg_lo)
             hi = min(hi, seg_hi)
             if lo > hi:

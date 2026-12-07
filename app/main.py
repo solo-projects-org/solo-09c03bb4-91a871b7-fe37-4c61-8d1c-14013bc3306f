@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -14,7 +15,7 @@ from flask import (
 )
 
 from . import db
-from .engine import evaluate_selection, search_parameters
+from .engine import SearchStats, evaluate_selection, search_parameters
 from .parser import CSVParseError, load_sample_bytes, parse_csv
 from .report import build_report_csv, report_filename
 from .sample_data import SAMPLE_LABELS
@@ -228,8 +229,10 @@ def create_app(config: dict | None = None) -> Flask:
         if not (1 <= h_max <= MAX_H):
             return jsonify({"error": f"h 搜索上限必须是 1..{MAX_H} 的正整数"}), 400
 
-        segments, labels, state = db.build_domain(dataset_id)
-        unlabeled = [s["seg_key"] for s in state["segments"] if s["label"] is None]
+        # 搜索只组装计算所需结构：新档案整数段读连号同值区间，不逐行读实测；
+        # 小数段与旧 SQLite 档案回退读取实测，口径与原来完全一致。
+        segments, labels, read_stats = db.build_search_context(dataset_id)
+        unlabeled = [key for key in segments if key not in labels]
         if unlabeled:
             return (
                 jsonify(
@@ -241,7 +244,22 @@ def create_app(config: dict | None = None) -> Flask:
                 400,
             )
 
-        results = search_parameters(segments, labels, k_max, h_max)
+        stats = SearchStats()
+        started = time.perf_counter()
+        results = search_parameters(segments, labels, k_max, h_max, stats=stats)
+        elapsed_ms = (time.perf_counter() - started) * 1000
+
+        stats_payload = {
+            "elapsed_ms": round(elapsed_ms, 2),
+            **read_stats,
+            **stats.as_dict(),
+            # 新档案快速段的 Series 不携带逐点行，基线累计量按入档实测总数还原：
+            # 旧搜索对每个 k、每段都要逐点累计一次。
+            "baseline_pointwise_accumulations": (
+                (k_max + 1) * int(read_stats["raw_measurement_total"])
+            ),
+        }
+
         return jsonify(
             {
                 "k_max": k_max,
@@ -251,6 +269,7 @@ def create_app(config: dict | None = None) -> Flask:
                 "results": [
                     {"k": r.k, "h_min": r.h_min, "h_max": r.h_max} for r in results
                 ],
+                "stats": stats_payload,
             }
         )
 

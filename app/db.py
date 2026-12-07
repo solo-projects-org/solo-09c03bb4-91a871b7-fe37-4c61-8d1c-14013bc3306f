@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import sqlite3
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,21 @@ CREATE TABLE IF NOT EXISTS measurements (
     meas_no     INTEGER NOT NULL,
     deviation   TEXT NOT NULL,
     UNIQUE (segment_id, meas_no)
+);
+
+-- 供搜索直接使用的连号同值区间（新档案：整段偏差均为整数微米时入档）。
+-- 与 measurements 在同一事务写入：写入失败则整份新档案不可见。
+-- 旧 SQLite 档案没有本表数据时，搜索自动回退到 measurements 逐点口径。
+CREATE TABLE IF NOT EXISTS segment_runs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    segment_id  INTEGER NOT NULL REFERENCES segments(id) ON DELETE CASCADE,
+    run_index   INTEGER NOT NULL,
+    start_meas  INTEGER NOT NULL,
+    end_meas    INTEGER NOT NULL,
+    deviation   TEXT NOT NULL,
+    run_count   INTEGER NOT NULL,
+    UNIQUE (segment_id, run_index),
+    CHECK (end_meas >= start_meas AND run_count = end_meas - start_meas + 1)
 );
 
 CREATE TABLE IF NOT EXISTS labels (
@@ -100,11 +116,50 @@ def close_db(_exc: BaseException | None = None) -> None:
 # ---------------------------------------------------------------------------
 
 
+def plan_segment_runs(parsed: ParsedCSV) -> dict[str, list[tuple[int, int, str, int]]]:
+    """把解析结果压缩为“连号同值区间”的入档计划。
+
+    返回 ``seg_key -> [(start_meas, end_meas, deviation_text, run_count), ...]``，
+    区间按测次顺序排列、互不重叠。仅当某段**整段偏差都是整数微米**时才生成
+    该段的区间；含小数偏差的段不出现在返回值中（搜索时逐点照常计算）。
+    跳号（相邻实测测次号不连续）或同值被缺口隔开时，会拆成不同区间。
+    """
+    by_seg: dict[str, list[tuple[int, Decimal]]] = {}
+    for row in parsed.rows:
+        by_seg.setdefault(row.seg_key, []).append((row.meas_no, row.deviation))
+
+    plan: dict[str, list[tuple[int, int, str, int]]] = {}
+    for seg_key, rows in by_seg.items():
+        rows.sort(key=lambda item: item[0])
+        if any(d != d.to_integral_value() for _, d in rows):
+            continue  # 小数偏差段不建立整数连号区间
+        raw_runs: list[list[Any]] = []
+        for meas_no, dev in rows:
+            if (
+                raw_runs
+                and meas_no == raw_runs[-1][1] + 1
+                and dev == raw_runs[-1][2]
+            ):
+                raw_runs[-1][1] = meas_no  # 延长连号同值区间
+            else:
+                raw_runs.append([meas_no, meas_no, dev])
+        plan[seg_key] = [
+            (start, end, str(int(dev)), end - start + 1)
+            for start, end, dev in raw_runs
+        ]
+    return plan
+
+
 def create_dataset(name: str, parsed: ParsedCSV, *, is_sample: bool = False) -> int:
-    """把解析后的 CSV 写入为一个新数据集，返回 dataset id。"""
+    """把解析后的 CSV（实测记录 + 供搜索的连号同值区间）写入为一个新数据集。
+
+    数据集、段、实测、区间在**同一个 SQLite 事务**内写入：任何一步失败都会
+    回滚，整份新档在列表/状态接口中均不可见。返回 dataset id。
+    """
     conn = get_db()
+    run_plan = plan_segment_runs(parsed)
     try:
-        with conn:  # 事务
+        with conn:  # 事务：异常时整体回滚
             cur = conn.execute(
                 "INSERT INTO datasets (name, is_sample) VALUES (?, ?)",
                 (name, 1 if is_sample else 0),
@@ -133,8 +188,26 @@ def create_dataset(name: str, parsed: ParsedCSV, *, is_sample: bool = False) -> 
                     for row in parsed.rows
                 ],
             )
+
+            run_rows: list[tuple[Any, ...]] = []
+            for seg_key, intervals in run_plan.items():
+                segment_id = seg_ids[seg_key]
+                for run_index, (start, end, dev_text, count) in enumerate(intervals):
+                    run_rows.append(
+                        (segment_id, run_index, start, end, dev_text, count)
+                    )
+            if run_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO segment_runs
+                        (segment_id, run_index, start_meas, end_meas, deviation, run_count)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    run_rows,
+                )
         return dataset_id
     except Exception:
+        # with conn 已回滚；显式抛出以便上层返回错误，且保证不留半截档案
         raise
 
 
@@ -179,6 +252,35 @@ def get_measurements(segment_id: int) -> list[sqlite3.Row]:
             (segment_id,),
         )
     )
+
+
+def get_runs(segment_id: int) -> list[sqlite3.Row]:
+    """读取段的连号同值区间（新档案才有；旧档案/小数段返回空列表）。"""
+    conn = get_db()
+    return list(
+        conn.execute(
+            """
+            SELECT run_index, start_meas, end_meas, deviation, run_count
+            FROM segment_runs WHERE segment_id = ? ORDER BY run_index
+            """,
+            (segment_id,),
+        )
+    )
+
+
+def count_measurements_by_segment(dataset_id: int) -> dict[int, int]:
+    conn = get_db()
+    rows = conn.execute(
+        """
+        SELECT s.id AS segment_id, COUNT(m.id) AS cnt
+        FROM segments s
+        LEFT JOIN measurements m ON m.segment_id = s.id
+        WHERE s.dataset_id = ?
+        GROUP BY s.id
+        """,
+        (dataset_id,),
+    ).fetchall()
+    return {int(r["segment_id"]): int(r["cnt"]) for r in rows}
 
 
 def get_label(segment_id: int) -> sqlite3.Row | None:
@@ -255,6 +357,17 @@ def build_domain(dataset_id: int):
         series = SegmentSeries.from_rows(seg_row["seg_key"], rows)
         segments[seg_row["seg_key"]] = series
 
+        run_rows = get_runs(seg_row["id"])
+        run_dicts = [
+            {
+                "start": r["start_meas"],
+                "end": r["end_meas"],
+                "deviation": r["deviation"],
+                "count": r["run_count"],
+            }
+            for r in run_rows
+        ]
+
         label_row = get_label(seg_row["id"])
         label_dict = None
         if label_row is not None:
@@ -279,6 +392,7 @@ def build_domain(dataset_id: int):
                     {"meas_no": r["meas_no"], "deviation": r["deviation"]}
                     for r in meas_rows
                 ],
+                "runs": run_dicts,
                 "label": label_dict,
             }
         )
@@ -305,3 +419,63 @@ def build_domain(dataset_id: int):
         "selection": selection,
     }
     return segments, labels, state
+
+
+def build_search_context(dataset_id: int):
+    """为参数搜索组装最小领域结构，并统计本次读取的档案数据量。
+
+    与 :func:`build_domain` 不同：整段整数偏差的新档案段直接使用入档的
+    ``segment_runs`` 闭式区间，**不读取该段的逐测次实测行**（实测仍完整入档，
+    供网页逐测次查看与报告核验）；没有区间数据的段（小数偏差段、旧 SQLite
+    档案）才读取 ``measurements`` 走逐点原口径。
+
+    返回 ``(segments, labels, read_stats)``。
+    """
+    from .engine import Label, Run, SegmentSeries
+
+    segments: dict[str, SegmentSeries] = {}
+    labels: dict[str, Label] = {}
+    read_stats: dict[str, int] = {
+        "measurement_records_read": 0,
+        "run_intervals_read": 0,
+        "segments_with_runs": 0,
+        "segments_without_runs": 0,
+        "raw_measurement_total": 0,
+    }
+    counts = count_measurements_by_segment(dataset_id)
+
+    for seg_row in get_segments(dataset_id):
+        segment_id = seg_row["id"]
+        seg_key = seg_row["seg_key"]
+        read_stats["raw_measurement_total"] += counts.get(segment_id, 0)
+
+        label_row = get_label(segment_id)
+        if label_row is not None:
+            if label_row["kind"] == "stable":
+                labels[seg_key] = Label("stable")
+            else:
+                labels[seg_key] = Label(
+                    "interval", label_row["start_meas"], label_row["end_meas"]
+                )
+
+        run_rows = get_runs(segment_id)
+        if run_rows:
+            runs = tuple(
+                Run(
+                    start_no=int(r["start_meas"]),
+                    end_no=int(r["end_meas"]),
+                    deviation=Decimal(r["deviation"]),
+                )
+                for r in run_rows
+            )
+            segments[seg_key] = SegmentSeries.from_runs(seg_key, runs)
+            read_stats["run_intervals_read"] += len(run_rows)
+            read_stats["segments_with_runs"] += 1
+        else:
+            meas_rows = get_measurements(segment_id)
+            read_stats["measurement_records_read"] += len(meas_rows)
+            rows = [(r["meas_no"], Decimal(r["deviation"])) for r in meas_rows]
+            segments[seg_key] = SegmentSeries.from_rows(seg_key, rows)
+            read_stats["segments_without_runs"] += 1
+
+    return segments, labels, read_stats

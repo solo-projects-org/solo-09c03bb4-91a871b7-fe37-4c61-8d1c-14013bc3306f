@@ -428,3 +428,75 @@ table.grid td .h-input { width: 90px; padding: 6px 8px; border: 1px solid var(--
   .field input { width: 100%; }
   .field { flex: 1 1 140px; }
 }
+
+/* ------------------------------------------------- 连号同值区间与加速统计 */
+
+.runs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.run-block {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid #cfe0ee;
+  background: var(--brand-soft);
+  font-size: 12.5px;
+  line-height: 1.3;
+  cursor: help;
+}
+.run-block b { color: var(--brand-dark); font-size: 12.5px; font-weight: 700; }
+.run-block .d-pos { color: var(--accent); font-weight: 800; }
+.run-block .d-neg { color: var(--brand); font-weight: 800; }
+.run-block .d-zero { color: var(--ink-soft); font-weight: 700; }
+.run-block em {
+  font-style: normal;
+  color: var(--ink-soft);
+  font-size: 11.5px;
+  background: rgba(255, 255, 255, .7);
+  border-radius: 5px;
+  padding: 0 5px;
+}
+.meas-detail { margin-bottom: 12px; }
+.meas-detail > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--brand);
+  user-select: none;
+  margin-bottom: 8px;
+}
+.meas-detail .chips { max-height: 260px; overflow-y: auto; padding: 2px; }
+
+.search-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid #cfe3f1;
+  border-radius: 10px;
+  background: var(--brand-soft);
+  font-size: 12.5px;
+  color: var(--brand-dark);
+}
+.search-stats .stats-title {
+  font-weight: 700;
+  margin-right: 2px;
+}
+.search-stats .stat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #fff;
+  border: 1px solid #d6e4f0;
+  color: var(--ink-soft);
+  white-space: nowrap;
+}
+.search-stats .stat-chip strong { color: var(--brand-dark); }

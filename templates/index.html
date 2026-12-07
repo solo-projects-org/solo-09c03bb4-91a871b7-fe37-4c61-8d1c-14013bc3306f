@@ -64,7 +64,7 @@
         <span class="step-no">3</span>
         <div>
           <h2>搜索整数预警参数</h2>
-          <p>每段从零累计：<code>累计 = max(0, 上轮累计 + 厚度偏差 − k)</code>，累计首次 ≥ <code>h</code> 即报警。枚举所有非负 k（上限 ≤ 200），给出同时满足全部标注的正整数 h 范围。</p>
+          <p>每段从零累计：<code>累计 = max(0, 上轮累计 + 厚度偏差 − k)</code>，累计首次 ≥ <code>h</code> 即报警。枚举所有非负 k（上限 ≤ 200），给出同时满足全部标注的正整数 h 范围。整段整数偏差的长卷会自动把<strong>连号同值区间</strong>合并为闭式计算（跳号断开、缺号不累计），小数段与旧档案仍按逐点口径搜索，结果一致。</p>
         </div>
       </div>
       <div class="search-row">
@@ -83,6 +83,7 @@
       <div id="searchMsg" class="msg" hidden></div>
       <div id="searchResult" hidden>
         <p id="searchSummary" class="search-summary"></p>
+        <div id="searchStats" class="search-stats" hidden></div>
         <div class="table-wrap">
           <table class="grid">
             <thead>
